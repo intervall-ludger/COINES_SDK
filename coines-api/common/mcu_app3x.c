@@ -76,8 +76,27 @@ extern uint8_t coines_spi_twi_instances[4];
 volatile bool pmic_dummy_read_pending = false;
 volatile bool serial_connected = false;
 static uint8_t serial_buffer[RX_BUFFER_SIZE] = { 0 };
-static volatile uint16_t serial_idx = 0, read_idx = 0;
-static uint8_t temp_rx;
+/* Circular RX ring: serial_idx = write head (ISR), read_idx = read tail (consumer),
+ * rx_count = bytes available. A real ring (not the old linear reset-on-drain buffer)
+ * lets `put` stream continuously without overflowing on partial drains. */
+static volatile uint16_t serial_idx = 0, read_idx = 0, rx_count = 0;
+#define RX_TEMP_SIZE 2048               /* read_any: CLI-safe (returns on short packets), batches when streaming */
+static uint8_t rx_temp[RX_TEMP_SIZE];   /* batch-read target, bulk-copied into the ring */
+
+/* Append a just-completed read_any transfer to the ring (two memcpys across the
+ * wrap) instead of byte-by-byte (which capped USB RX at ~120 KB/s). Drops the tail
+ * of the data if the ring is full. ISR context. */
+static void rx_store(const uint8_t *src, uint16_t n)
+{
+    uint16_t space = (uint16_t)(RX_BUFFER_SIZE - rx_count);
+    if (n > space) n = space;
+    uint16_t first = (uint16_t)(RX_BUFFER_SIZE - serial_idx);
+    if (first > n) first = n;
+    memcpy(&serial_buffer[serial_idx], src, first);
+    if (n > first) memcpy(&serial_buffer[0], src + first, (size_t)(n - first));
+    serial_idx = (uint16_t)((serial_idx + n) % RX_BUFFER_SIZE);
+    rx_count = (uint16_t)(rx_count + n);
+}
 
 #if defined(MCU_APP31) || defined(MCU_HEAR3X)
 static struct bq_status bq_state;
@@ -389,8 +408,8 @@ static void cdc_acm_user_ev_handler(app_usbd_class_inst_t const * p_inst, app_us
         case APP_USBD_CDC_ACM_USER_EVT_PORT_OPEN:
             check_com_port_connection(1);
 
-            /* Setup a read */
-            (void)app_usbd_cdc_acm_read(&m_app_cdc_acm, &temp_rx, 1);
+            /* Arm a batch read (bulk-copied on RX_DONE) */
+            (void)app_usbd_cdc_acm_read_any(&m_app_cdc_acm, rx_temp, sizeof(rx_temp));
             tx_pending = false;
             break;
         case APP_USBD_CDC_ACM_USER_EVT_PORT_CLOSE:
@@ -407,21 +426,16 @@ static void cdc_acm_user_ev_handler(app_usbd_class_inst_t const * p_inst, app_us
             break;
         case APP_USBD_CDC_ACM_USER_EVT_RX_DONE:
         {
+            /* Bulk-copy the completed transfer, then drain any immediately-ready
+             * data, re-arming the batch read each time. */
+            rx_store(rx_temp, (uint16_t)app_usbd_cdc_acm_rx_size(&m_app_cdc_acm));
             do
             {
-                serial_buffer[serial_idx] = temp_rx;
-
-                /* Overwrite the last byte in case the buffer has been read */
-                if (serial_idx < (RX_BUFFER_SIZE - 1))
+                ret = app_usbd_cdc_acm_read_any(&m_app_cdc_acm, rx_temp, sizeof(rx_temp));
+                if (ret == NRF_SUCCESS)
                 {
-                    serial_idx++;
+                    rx_store(rx_temp, (uint16_t)app_usbd_cdc_acm_rx_size(&m_app_cdc_acm));
                 }
-                else
-                {
-                    serial_idx = (RX_BUFFER_SIZE - 1);
-                }
-
-                ret = app_usbd_cdc_acm_read(&m_app_cdc_acm, &temp_rx, 1);
             } while (ret == NRF_SUCCESS);
             if ((comm_intf_config) && (comm_intf_config->intf_rx_complete_callback))
             {
@@ -1151,45 +1165,13 @@ int16_t coines_open_comm_intf(enum coines_comm_intf intf_type, void *arg)
 (void) coines_watchdog_config(35000);
 #endif
 
-#if defined(MCU_HEAR3X)
-    while (!(serial_connected || ble_nus_connected))
-#else
-    while (!(serial_connected || nrf_gpio_pin_read(SWITCH2) == 0 || ble_nus_connected))
-#endif
-    {
-#if defined(MCU_APP31) || defined(MCU_HEAR3X)
-        coines_watchdog_feed();
-#endif
-        nrf_delay_ms(500);
-#if defined(MCU_APP31) || defined(MCU_HEAR3X)
-        bq_get_status(&pmic_dev, &bq_state);
-        switch (bq_state.status)
-        {
-            case BQ_STATUS_CHARGE_DONE: /* White color */
-                coines_set_led(COINES_LED_RED, COINES_LED_STATE_ON);
-                coines_set_led(COINES_LED_GREEN, COINES_LED_STATE_ON);
-                coines_set_led(COINES_LED_BLUE, COINES_LED_STATE_ON);
-                break;
-
-            case BQ_STATUS_CHARGE_IN_PROGRESS: /* Magenta color */
-                coines_set_led(COINES_LED_RED, COINES_LED_STATE_ON);
-                coines_set_led(COINES_LED_GREEN, COINES_LED_STATE_OFF);
-                coines_set_led(COINES_LED_BLUE, COINES_LED_STATE_ON);
-                break;
-
-            default: /* Red color */
-                coines_set_led(COINES_LED_RED, COINES_LED_STATE_ON);
-                coines_set_led(COINES_LED_GREEN, COINES_LED_STATE_OFF);
-                coines_set_led(COINES_LED_BLUE, COINES_LED_STATE_OFF);
-                break;
-        }
-#endif
-    }
-
-    /* Set RED Led ON when communication is established */
-    coines_set_led(COINES_LED_RED, COINES_LED_STATE_ON);
-    coines_set_led(COINES_LED_BLUE, COINES_LED_STATE_OFF);
-    coines_set_led(COINES_LED_GREEN, COINES_LED_STATE_OFF);
+    /* Boot standalone: do NOT block here waiting for a USB host / button / BLE.
+     * The stock COINES loop spun until serial_connected (or SWITCH2/BLE) and
+     * meanwhile showed the PMIC charge state on the LED -- "charge in progress"
+     * is magenta, so an unplugged-but-not-opened board stayed magenta forever and
+     * looked like the boot had hung. The app's main loop drives the LED and feeds
+     * the watchdog, so return immediately and let USB enumerate in the background. */
+    (void)bq_state;
 
     return COINES_SUCCESS;
 }
@@ -1368,12 +1350,7 @@ uint16_t coines_intf_available(enum coines_comm_intf intf)
 {
     if ((intf == COINES_COMM_INTF_USB) && (serial_connected))
     {
-        if (read_idx >= serial_idx)
-        {
-            return 0;
-        }
-
-        return serial_idx - read_idx;
+        return rx_count;
     }
     else if (intf == COINES_COMM_INTF_BLE)
     {
@@ -1472,9 +1449,11 @@ void coines_flush_intf(enum coines_comm_intf intf)
 {
     if ((intf == COINES_COMM_INTF_USB) && (serial_connected))
     {
+        NRFX_IRQ_DISABLE(USBD_IRQn);
         serial_idx = 0;
         read_idx = 0;
-        memset(serial_buffer, 0, RX_BUFFER_SIZE);
+        rx_count = 0;
+        NRFX_IRQ_ENABLE(USBD_IRQn);
     }
     else if (intf == COINES_COMM_INTF_BLE)
     {
@@ -1484,26 +1463,19 @@ void coines_flush_intf(enum coines_comm_intf intf)
 
 static uint16_t read_serial_buffer(uint8_t *buffer, uint16_t len)
 {
-    uint16_t bytes_read = 0;
-
     NRFX_IRQ_DISABLE(USBD_IRQn);
 
-    while ((read_idx <= serial_idx) && (bytes_read < len))
-    {
-        buffer[bytes_read] = serial_buffer[read_idx];
-        read_idx++;
-        bytes_read++;
-    }
-
-    if (read_idx >= serial_idx)
-    {
-        read_idx = 0;
-        serial_idx = 0;
-    }
+    uint16_t n = (len < rx_count) ? len : rx_count;
+    uint16_t first = (uint16_t)(RX_BUFFER_SIZE - read_idx);
+    if (first > n) first = n;
+    memcpy(buffer, &serial_buffer[read_idx], first);
+    if (n > first) memcpy(buffer + first, &serial_buffer[0], (size_t)(n - first));
+    read_idx = (uint16_t)((read_idx + n) % RX_BUFFER_SIZE);
+    rx_count = (uint16_t)(rx_count - n);
 
     NRFX_IRQ_ENABLE(USBD_IRQn);
 
-    return bytes_read;
+    return n;
 }
 
 uint16_t coines_read_intf_non_block(enum coines_comm_intf intf, void *buffer, uint16_t len)
@@ -1577,7 +1549,7 @@ int __attribute__((weak)) _read(int fd, void *buffer, int len)
 {
     if (fd == 0)
     {
-        while ((serial_idx - read_idx) < len)
+        while (rx_count < len)
             ;
 
         return read_serial_buffer((uint8_t*)buffer, (uint16_t)len);

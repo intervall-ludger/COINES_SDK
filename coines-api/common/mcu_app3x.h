@@ -75,7 +75,7 @@
 #define EEPROM_CS_BYTE_INDEX          (9)
 
 #ifndef RX_BUFFER_SIZE
-#define RX_BUFFER_SIZE                2060
+#define RX_BUFFER_SIZE                16384   /* large RX ring lets `put` stream a window ahead instead of stop-and-wait */
 #endif
 
 /**********************************************************************************/
